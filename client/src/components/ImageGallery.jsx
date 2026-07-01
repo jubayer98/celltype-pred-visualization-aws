@@ -72,7 +72,7 @@ function ImageGallery({
       try {
         // 1. Fetch celltype legend
         const legendResponse = await fetch(
-          `http://localhost:3000/api/images/${coreId}/csv?prefix=sp_`,
+          `${import.meta.env.VITE_BASE_URL}/api/images/${coreId}/csv?prefix=sp_`,
           { signal: abortController.signal }
         );
         if (legendResponse.ok) {
@@ -96,7 +96,7 @@ function ImageGallery({
 
         // 2. Fetch image list
         const response = await fetch(
-          `http://localhost:3000/api/images/${coreId}`,
+          `${import.meta.env.VITE_BASE_URL}/api/images/${coreId}`,
           { signal: abortController.signal }
         );
         if (!response.ok) {

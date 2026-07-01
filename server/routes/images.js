@@ -1,75 +1,107 @@
 const express = require('express');
-const fs = require('fs');
-const path = require('path');
+const { ListObjectsV2Command } = require('@aws-sdk/client-s3');
 
-module.exports = (imageBaseDirectory) => {
+module.exports = (s3, bucketName) => {
   const router = express.Router();
+  const bucketRegion = process.env.AWS_BUCKET_REGION;
 
-  router.get('/image-sets', (req, res) => {
-    fs.readdir(imageBaseDirectory, { withFileTypes: true }, (err, dirents) => {
-      if (err) {
-        console.error('Error reading image base directory:', err);
-        return res.status(500).json({ error: 'Could not retrieve image sets.' });
-      }
+  // Helper to generate the public S3 URL base
+  const s3BaseUrl = `https://${bucketName}.s3.${bucketRegion}.amazonaws.com`;
 
-      const imageSets = dirents
-        .filter(dirent => dirent.isDirectory())
-        .map(dirent => dirent.name);
+  // 1. GET ALL IMAGE SETS (Folders in S3)
+  router.get('/image-sets', async (req, res) => {
+    try {
+      const command = new ListObjectsV2Command({
+        Bucket: bucketName,
+        Delimiter: '/', // Forces S3 to return top-level virtual folders
+      });
+
+      const response = await s3.send(command);
+      
+      // Map and clean up trailing slashes safely (e.g., "set1/" -> "set1")
+      const imageSets = (response.CommonPrefixes || [])
+        .map(prefix => prefix.Prefix.replace(/\/$/, '')) 
+        .filter(Boolean); // Prevents empty strings from making it to the list
 
       res.json(imageSets);
-    });
+    } catch (err) {
+      console.error('Error fetching image sets from S3:', err);
+      res.status(500).json({ error: 'Could not retrieve image sets.' });
+    }
   });
 
-  router.get('/images/:imageSet', (req, res) => {
-    const imageSet = req.params.imageSet;
-    const directoryPath = path.join(imageBaseDirectory, imageSet, 'images');
+  // 2. GET ALL IMAGES INSIDE A SPECIFIC SET
+  router.get('/images/:imageSet', async (req, res) => {
+    const { imageSet } = req.params;
+    const prefixPath = `${imageSet}/images/`; 
 
-    fs.readdir(directoryPath, (err, files) => {
-      if (err) {
-        // If the directory doesn't exist or there's another error, send a 404 response.
-        console.error('Error reading directory:', err);
-        return res.status(404).json({ error: 'Image set not found.' });
+    try {
+      const command = new ListObjectsV2Command({
+        Bucket: bucketName,
+        Prefix: prefixPath,
+      });
+
+      const response = await s3.send(command);
+
+      // Guard check: handling an empty response or missing directory gracefully
+      if (!response.Contents || response.Contents.length === 0) {
+        return res.status(404).json({ error: 'Image set not found or empty.' });
       }
 
-      // Filter out any non-image files if necessary (e.g., .DS_Store on macOS)
-      const imageFiles = files.filter(file => {
-        const extension = path.extname(file).toLowerCase();
-        return ['.png', '.jpg', '.jpeg', '.gif'].includes(extension);
-      });
+      const validExtensions = ['.png', '.jpg', '.jpeg', '.gif'];
+      const imageUrls = response.Contents
+        .map(file => file.Key)
+        .filter(key => {
+          // Robust extension checking that safely ignores folder paths
+          const lastDot = key.lastIndexOf('.');
+          if (lastDot === -1) return false;
+          const ext = key.substring(lastDot).toLowerCase();
+          return validExtensions.includes(ext);
+        })
+        .map(key => `${s3BaseUrl}/${key}`); 
 
-      // Create an array of full URLs for the images.
-      // This creates a full, absolute URL that the browser can find.
-      const imageUrls = imageFiles.map(file => {
-        const serverBaseUrl = `${req.protocol}://${req.get('host')}`; // -> "http://localhost:3000"
-        const imagePath = `/images/${imageSet}/images/${file}`;
-        return `${serverBaseUrl}${imagePath}`;
-      });
-      
       res.json(imageUrls);
-    });
+    } catch (err) {
+      console.error('Error reading directory from S3:', err);
+      res.status(500).json({ error: 'Error fetching images.' });
+    }
   });
 
-  router.get('/images/:imageSet/csv', (req, res) => {
+  // 3. GET CSV URL (Bypasses tricky browser redirect CORS blocks)
+// 3. GET CSV (Backend Proxy Route - Keeps Frontend Code Intact)
+  // Instead of redirecting, the backend downloads the text from S3 and delivers it directly.
+  router.get('/images/:imageSet/csv', async (req, res) => {
     const { imageSet } = req.params;
-    const { prefix } = req.query; // Get the prefix from the query parameters.
+    const { prefix } = req.query;
 
-    // If a prefix is provided, prepend it to the filename.
-    // Otherwise, use the default filename.
     const filename = prefix
       ? `${prefix}${imageSet}_celltype_info.csv`
       : 'celltype_info.csv';
 
-    const filePath = path.join(imageBaseDirectory, imageSet, 'images', filename);
-    res.sendFile(filePath, (err) => {
-      if (err) {
-        if (err.code === 'ENOENT') {
-          console.error('CSV file not found:', filePath);
-          return res.status(404).json({ error: 'CSV file not found.' });
-        }
-        console.error('Error sending file:', err);
-        return res.status(500).json({ error: 'Error sending file.' });
-      }
-    });
+    const csvS3Key = `${imageSet}/images/${filename}`;
+
+    try {
+      // Import the dynamic command if you haven't at the top of the file
+      const { GetObjectCommand } = require('@aws-sdk/client-s3');
+
+      const command = new GetObjectCommand({
+        Bucket: bucketName,
+        Key: csvS3Key,
+      });
+
+      const s3Response = await s3.send(command);
+      
+      // Convert the incoming S3 data stream into a readable text string
+      const csvText = await s3Response.Body.transformToString();
+
+      // Set explicit text content type headers so your frontend fetch reads it perfectly
+      res.setHeader('Content-Type', 'text/csv');
+      res.status(200).send(csvText);
+
+    } catch (err) {
+      console.error('Error proxying CSV file from S3:', err);
+      res.status(500).json({ error: 'Could not retrieve csv file from cloud storage.' });
+    }
   });
 
   return router;
